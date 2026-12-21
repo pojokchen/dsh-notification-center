@@ -253,16 +253,19 @@ const playCat = (conf) => {
 }
 
 const showNotification = (title, body) => {
-  if (!('Notification' in window)) return 'unsupported'
+  if (!('Notification' in window)) return nativeNotify(title, body)
   const fire = () => {
     try {
       new Notification(String(title), { body: String(body || '') })
       return 'granted'
-    } catch (_) { return 'error' }
+    } catch (_) { return nativeNotify(title, body) }
   }
   if (Notification.permission === 'granted') return fire()
-  if (Notification.permission === 'denied') return 'denied'
-  Notification.requestPermission().then((p) => { if (p === 'granted') fire() }).catch(() => {})
+  if (Notification.permission === 'denied') return nativeNotify(title, body)
+  Notification.requestPermission().then((p) => {
+    if (p === 'granted') fire()
+    else nativeNotify(title, body)
+  }).catch(() => { nativeNotify(title, body) })
   return 'requested'
 }
 
@@ -350,7 +353,9 @@ const handleItem = (item) => {
     if (now - lastNotifyAt < (Number(settings.cooldownMs) || 0)) return
   }
   lastNotifyAt = Date.now()
-  if (settings.notif && (!conf || conf.notify !== false)) {
+  // hostToast: the host already showed this approval with Allow/Deny buttons.
+  // A second plain bubble would hide those buttons. Sound and history stay.
+  if (settings.notif && (!conf || conf.notify !== false) && !item.hostToast) {
     if (IS_PACKAGED) nativeNotify(item.title, item.body)
     else showNotification(item.title, item.body)
   }
@@ -833,7 +838,7 @@ function apply(ctx) {
       ['subagent', '子任务完成', '子代理结束'],
       ['workflow', 'Workflow 完成', '多代理工作流结束'],
       ['job', '后台任务完成', '后台命令结束'],
-      ['approval', '等待批准', '模型请求权限/批准时，需要你操作']
+      ['approval', '等待批准', '在系统通知上点允许或拒绝即生效；划掉通知后仍可用应用内卡片']
     ]
     const stopRows = [
       ['error', '报错停止', '生成过程中出错'],

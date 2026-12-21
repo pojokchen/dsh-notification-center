@@ -1,6 +1,111 @@
 // DSH host half: completion notifications for conversation / task events.
 // Provides a JSON poll endpoint under /dsh-notification-center/ that the
 // browser client fetches. Install as a host composition plugin (cordis.yml).
+import { spawn } from 'node:child_process'
+import { platform } from 'node:os'
+
+const LINUX = platform() === 'linux'
+
+// notify-send prints the action name, or on some servers the button label.
+export function approvalAction(text) {
+  const line = String(text || '').split('\n', 1)[0].trim()
+  if (line === 'allow' || line === '允许') return 'allowed-once'
+  if (line === 'deny' || line === '拒绝') return 'rejected'
+  return null
+}
+
+// The in-app card and the notification buttons answer the same request.
+// An explicit allow/deny wins. Closing the bubble is not a decision.
+// 'unavailable' from the page (no card) keeps waiting for a button.
+export function firstDecision(action, page) {
+  return new Promise((resolve) => {
+    let fromAction = false
+    let actionValue
+    let pageValue
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const consider = () => {
+      if (settled) return
+      if (fromAction && (actionValue === 'allowed-once' || actionValue === 'rejected')) {
+        finish(actionValue)
+        return
+      }
+      if (pageValue !== undefined && pageValue !== 'unavailable') {
+        finish(pageValue)
+        return
+      }
+      if (fromAction && pageValue !== undefined) finish(pageValue)
+    }
+    action.then((value) => {
+      fromAction = true
+      actionValue = value
+      consider()
+    })
+    page.then((value) => {
+      pageValue = value
+      consider()
+    })
+  })
+}
+
+// Linux only. The action promise resolves to an outcome or null (dismissed,
+// expired, or notify-send missing). The chosen action is read from an extra
+// fd: notify-send writes that with write()+fsync, while its stdout print is
+// block-buffered and can still be empty when the process exits.
+function notifyApproval(title, body) {
+  if (!LINUX) return null
+  let child
+  let done = false
+  const action = new Promise((resolve) => {
+    const finish = (text) => {
+      if (done) return
+      done = true
+      resolve(approvalAction(text))
+    }
+    try {
+      child = spawn('notify-send', [
+        '--app-name=DeepSeek Harness',
+        '--urgency=normal',
+        '--expire-time=300000',
+        '--action=allow=允许',
+        '--action=deny=拒绝',
+        '--selected-action-fd=3',
+        '--wait',
+        '--',
+        String(title || '需要你的批准'),
+        String(body || '')
+      ], { stdio: ['ignore', 'pipe', 'ignore', 'pipe'] })
+    } catch (_) {
+      finish('')
+      return
+    }
+    const take = (stream) => {
+      if (!stream) return
+      let out = ''
+      stream.on('data', (chunk) => {
+        if (out.length < 200) out += String(chunk)
+        if (approvalAction(out)) finish(out)
+      })
+      stream.once('error', () => {})
+      stream.once('close', () => { if (out) finish(out) })
+    }
+    take(child.stdio[3])
+    take(child.stdout)
+    child.once('error', () => finish(''))
+    child.once('close', () => finish(''))
+  })
+  return {
+    action,
+    close() {
+      try { if (child) child.kill() } catch (_) { /* already gone */ }
+    }
+  }
+}
+
 export default {
   name: 'dsh-notification-center',
   inject: ['webServer'],
@@ -11,7 +116,10 @@ export default {
     const MAX_QUEUE = 100
     const push = (sessionId, kind, title, body, extra) => {
       seq += 1
-      const rec = { id: seq, sessionId: sessionId || '', kind, title, body, at: Date.now() }
+      const rec = { id: seq, kind, title, body, at: Date.now() }
+      // Absent sessionId is not stored as ''. The poll keeps an unbound
+      // approval record visible; other kinds still require a real id.
+      if (sessionId) rec.sessionId = String(sessionId)
       if (extra && typeof extra === 'object') {
         for (const k of Object.keys(extra)) rec[k] = extra[k]
       }
@@ -74,21 +182,68 @@ export default {
 
     // The model asks for permission / approval — the user needs to act now.
     // Waterfall: observe, record, and ALWAYS continue the chain.
+    // Agent.id on approval/request is the SessionId (dsh 0.3). An older path
+    // looked for agent.session.header.id, which this request does not carry.
+    // '' means the request had no session id; the poll still shows that record.
+    const textId = (value) => (typeof value === 'string' && value ? value : '')
+    const sessionIdOf = (req) => {
+      if (!req || typeof req !== 'object') return ''
+      const agent = req.agent && typeof req.agent === 'object' ? req.agent : null
+      const direct = textId(agent && agent.id)
+      if (direct) return direct
+      const session = agent && agent.session ? agent.session : req.session
+      if (typeof session === 'string') return textId(session)
+      if (!session || typeof session !== 'object') return ''
+      const header = session.header
+      if (!header || typeof header !== 'object') return ''
+      return textId(header.id)
+    }
+    // prepend: this listener runs before the desktop answerer. Calling next()
+    // opens the in-app card and that card then owns the request, so a later
+    // notification click cannot replace it. Wait for the notification button
+    // first. Only a dismissed bubble (no button) falls through to the card.
     ctx.on('approval/request', (req, next) => {
+      const title = '需要你的批准'
+      let body = '模型正在等待你的批准'
+      let sid = ''
       try {
-        let sid = ''
-        let body = '模型正在等待你的批准'
+        sid = sessionIdOf(req)
         if (req) {
-          if (req.agent && req.agent.id) sid = String(req.agent.id)
           const parts = []
           if (req.toolName) parts.push(String(req.toolName))
-          if (req.reason) parts.push(String(req.reason))
+          const reason = req.displayReason && (req.displayReason.zh || req.displayReason.en)
+            ? (req.displayReason.zh || req.displayReason.en)
+            : req.reason
+          if (reason) parts.push(String(reason))
           if (parts.length) body = '等待批准: ' + parts.join(' · ')
         }
-        push(sid, 'approval', '需要你的批准', body)
-      } catch (_) { /* never break the approval chain */ }
-      return next()
-    })
+      } catch (_) { /* keep the fallback copy */ }
+      const toast = notifyApproval(title, body)
+      try {
+        push(sid, 'approval', title, body, toast ? { hostToast: true } : undefined)
+      } catch (_) { /* the decision path still has to run */ }
+      if (!toast) return next()
+      const signal = req && req.signal
+      const onAbort = () => toast.close()
+      if (signal && typeof signal.addEventListener === 'function') {
+        if (signal.aborted) toast.close()
+        else signal.addEventListener('abort', onAbort, { once: true })
+      }
+      const dropAbort = () => {
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort)
+        }
+      }
+      return toast.action.then((outcome) => {
+        dropAbort()
+        if (signal && signal.aborted) return 'cancelled'
+        if (outcome) return outcome
+        return next()
+      }, () => {
+        dropAbort()
+        return next()
+      })
+    }, true)
 
     // Subagent (subtask) lifecycle. The parent session id must be captured at
     // `subagent/start`, while the child is guaranteed live: by the time
@@ -202,7 +357,11 @@ export default {
           const after = Number(url.searchParams.get('after')) || 0
           const items = []
           for (const q of queue) {
-            if (q.id > after && (!session || q.sessionId === session)) items.push(q)
+            // Unscoped approval records (no session id on the request) stay
+            // visible to whichever session is polling. Other kinds still match
+            // only their own session id.
+            const visible = !session || q.sessionId === session || (q.kind === 'approval' && !q.sessionId)
+            if (q.id > after && visible) items.push(q)
           }
           const lastId = items.length ? items[items.length - 1].id : after
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
