@@ -243,7 +243,7 @@ export default {
         dropAbort()
         return next()
       })
-    }, true)
+    }, { prepend: true })
 
     // Subagent (subtask) lifecycle. The parent session id must be captured at
     // `subagent/start`, while the child is guaranteed live: by the time
